@@ -16,6 +16,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import { closeWeb, openWeb, WEB_SESSION, webCli, webPaths } from "./web/session.ts";
+
 const ARTIFACT_DIR = ".playwright-cli";
 const ACTIONS = [
 	"open",
@@ -58,6 +60,7 @@ interface BrowserParams {
 	width?: number;
 	height?: number;
 	level?: "error" | "warning" | "info" | "debug";
+	web?: boolean;
 }
 
 interface BrowserDetails {
@@ -308,12 +311,13 @@ function commandArgs(params: BrowserParams, artifactPath?: string): string[] {
 
 export default function (pi: ExtensionAPI) {
 	const sessions = new Map<string, string>();
+	let webOpened = false;
 
 	pi.registerTool({
 		name: "browser",
 		label: "Web Browser",
 		description:
-			"Navigate and test a running web UI in any project through Playwright CLI. Actions: open(url,headed optional), goto(url), snapshot(target/depth/boxes optional), click(target), fill(target,text,submit optional), type(text), press(key), hover(target), select(target,value), check(target), uncheck(target), screenshot(target/filename/fullPage/hires optional), console(level optional), requests, resize(width,height), reload, back, forward, close. Targets may be snapshot refs such as e12 or unique Playwright selectors. open and goto accept absolute HTTP(S) URLs on any origin. open defaults to PI_BROWSER_URL when set; otherwise url is required.",
+			"Navigate and test a running web UI in any project through Playwright CLI. Actions: open(url,headed optional), goto(url), snapshot(target/depth/boxes optional), click(target), fill(target,text,submit optional), type(text), press(key), hover(target), select(target,value), check(target), uncheck(target), screenshot(target/filename/fullPage/hires optional), console(level optional), requests, resize(width,height), reload, back, forward, close. Targets may be snapshot refs such as e12 or unique Playwright selectors. open and goto accept absolute HTTP(S) URLs on any origin. open defaults to PI_BROWSER_URL when set; otherwise url is required. Set web=true on any action to use the shared persistent web profile of browser_search (cookies and consent kept across sessions) instead of an isolated session, e.g. to read search results.",
 		promptSnippet:
 			"Navigate and test web UIs, inspect snapshots, and capture screenshots",
 		promptGuidelines: [
@@ -390,13 +394,24 @@ export default function (pi: ExtensionAPI) {
 			level: Type.Optional(
 				StringEnum(["error", "warning", "info", "debug"] as const),
 			),
+			web: Type.Optional(
+				Type.Boolean({
+					description: "Use the shared persistent web profile (browser_search's session) instead of an isolated session; for reading web search results",
+				}),
+			),
 		}),
 		executionMode: "sequential" as ToolExecutionMode,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const typedParams = params as BrowserParams;
-			const session = sessionName(ctx);
-			const outputDir = join(ctx.cwd, ARTIFACT_DIR, session);
+			const web = typedParams.web === true;
+			if (web && typedParams.headed) {
+				throw new Error("headed is not available with web=true; the web profile runs headless");
+			}
+			const session = web ? WEB_SESSION : sessionName(ctx);
+			// playwright-cli namespaces sessions by workspace, so web commands use a fixed cwd.
+			const execCwd = web ? webPaths().dir : ctx.cwd;
+			const outputDir = web ? webPaths().output : join(ctx.cwd, ARTIFACT_DIR, session);
 
 			let artifactPath: string | undefined;
 			if (typedParams.action === "snapshot") {
@@ -423,34 +438,46 @@ export default function (pi: ExtensionAPI) {
 
 			const command = commandArgs(typedParams, artifactPath);
 			await mkdir(outputDir, { recursive: true });
-			if (typedParams.action === "open") {
-				const configPath = join(outputDir, "browser.config.json");
-				await writeFile(configPath, JSON.stringify(await isolatedConfig(ctx.cwd, outputDir)), { mode: 0o600 });
-				command.push(`--config=${configPath}`);
+			let result: { stdout: string; output: string };
+			if (web) {
+				const exec = pi.exec.bind(pi);
+				// Track even failed opens so shutdown can clean up partial launches.
+				if (typedParams.action === "open") webOpened = true;
+				result = typedParams.action === "open"
+					? await openWeb(exec, command[1], signal)
+					: await webCli(exec, command, { signal });
+				if (typedParams.action === "close") webOpened = false;
+			} else {
+				if (typedParams.action === "open") {
+					const configPath = join(outputDir, "browser.config.json");
+					await writeFile(configPath, JSON.stringify(await isolatedConfig(ctx.cwd, outputDir)), { mode: 0o600 });
+					command.push(`--config=${configPath}`);
+				}
+				const args = playwrightArgs([`-s=${session}`, ...command], outputDir);
+				// Track even failed opens so shutdown can clean up partial launches.
+				if (typedParams.action === "open") sessions.set(session, ctx.cwd);
+				const executed = await pi.exec("env", args, {
+					cwd: ctx.cwd,
+					signal,
+					timeout: 60_000,
+				});
+				const output = [executed.stdout.trim(), executed.stderr.trim()]
+					.filter(Boolean)
+					.join("\n");
+				if (executed.killed) {
+					throw new Error(
+						`playwright cli interrupted (timeout or cancellation)\n${output}`.trim(),
+					);
+				}
+				if (executed.code !== 0) {
+					throw new Error(
+						output || `playwright cli exited with code ${executed.code}`,
+					);
+				}
+				result = { stdout: executed.stdout, output };
+				if (typedParams.action === "close") sessions.delete(session);
 			}
-			const args = playwrightArgs([`-s=${session}`, ...command], outputDir);
-			// Track even failed opens so shutdown can clean up partial launches.
-			if (typedParams.action === "open") sessions.set(session, ctx.cwd);
-			const result = await pi.exec("env", args, {
-				cwd: ctx.cwd,
-				signal,
-				timeout: 60_000,
-			});
-			const output = [result.stdout.trim(), result.stderr.trim()]
-				.filter(Boolean)
-				.join("\n");
-			if (result.killed) {
-				throw new Error(
-					`playwright cli interrupted (timeout or cancellation)\n${output}`.trim(),
-				);
-			}
-			if (result.code !== 0) {
-				throw new Error(
-					output || `playwright cli exited with code ${result.code}`,
-				);
-			}
-
-			if (typedParams.action === "close") sessions.delete(session);
+			const output = result.output;
 
 			const details: BrowserDetails = {
 				action: typedParams.action,
@@ -480,7 +507,7 @@ export default function (pi: ExtensionAPI) {
 				fullOutputPath = artifactPath;
 				details.snapshotPath = artifactPath;
 			} else {
-				const snapshot = await linkedSnapshot(result.stdout, ctx.cwd, outputDir);
+				const snapshot = await linkedSnapshot(result.stdout, execCwd, outputDir);
 				if (snapshot) {
 					text += `\n\n### Current page snapshot\n${snapshot.content}`;
 					fullOutputPath = snapshot.path;
@@ -507,6 +534,14 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		if (webOpened) {
+			try {
+				await closeWeb(pi.exec.bind(pi));
+				webOpened = false;
+			} catch (error) {
+				ctx.ui.notify(`Could not close browser ${WEB_SESSION}: ${String(error)}`, "warning");
+			}
+		}
 		for (const [session, cwd] of sessions) {
 			try {
 				const result = await pi.exec(
